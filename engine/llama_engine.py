@@ -74,11 +74,27 @@ def model_status() -> Optional[str]:
     return None  # loadable on demand
 
 
+def _ensure_cuda_dlls() -> None:
+    """Register CUDA runtime DLL directories before importing llama_cpp.
+
+    The cu124 CUDA wheel's llama.dll links against CUDA runtime libraries
+    (cudart, cublas, cudnn) that are not on the default Windows DLL search
+    path.  This call is a no-op on non-Windows or when no CUDA runtime is
+    found, so it never breaks the CPU path.
+    """
+    try:
+        from engine.cuda_dll import ensure_cuda_dll_dirs
+        ensure_cuda_dll_dirs()
+    except Exception:
+        pass
+
+
 def _backend_wheel() -> str:
     """Which llama-cpp wheel flavor is usable: "cuda" when the verified CUDA
     marker exists and llama_cpp imports, "cpu" when llama_cpp imports without
     the marker, "none" when there is no llama_cpp at all."""
     try:
+        _ensure_cuda_dlls()
         import llama_cpp  # noqa: F401
     except Exception:
         return "none"
@@ -197,6 +213,7 @@ def _load_sync() -> None:
     if _STATE["model"] is not None and _STATE["path"] == path:
         return  # already loaded
     try:
+        _ensure_cuda_dlls()
         from llama_cpp import Llama
 
         n_threads = _resolved_threads()
