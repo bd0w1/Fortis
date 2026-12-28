@@ -75,6 +75,15 @@ async def generate_report_result(
         message = str(e)
         is_gate = "allow_stub" in message
         return {"error": message, "status": 409 if is_gate else 400, "stub_gate": is_gate}
+    except RuntimeError:
+        return {
+            "error": (
+                "The language model backend is unavailable or returned an "
+                "error. Check that Ollama is running and a model is "
+                "available, then try again."
+            ),
+            "status": 503,
+        }
     return {
         "download_url": f"/report/download/{filename}",
         "filename": filename,

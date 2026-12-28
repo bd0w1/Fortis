@@ -25,6 +25,8 @@ import json
 import logging
 from typing import List, Dict, Tuple
 
+from pydantic import ValidationError
+
 from . import vectorstore, store, progress
 from .config import settings
 from engine import chat
@@ -235,6 +237,8 @@ def _parse_json_response(text: str) -> Dict:
     except json.JSONDecodeError:
         text = re.sub(r",(\s*[}\]])", r"\1", text)
         data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("Model response was not a valid JSON object.")
     if "diagram" in data and data["diagram"] is not None:
         if not is_valid_mermaid(data["diagram"]):
             logger.warning("Invalid mermaid diagram in LLM response; setting to None")
@@ -261,7 +265,13 @@ async def _generate_flat(engagement_id: str, focus_instructions: str) -> Securit
         user_content += f"\n\n=== Additional client instructions ===\n{focus_instructions}"
 
     data = await _call_json(FLAT_SYSTEM_PROMPT, user_content)
-    return SecurityReport.model_validate(data)
+    try:
+        return SecurityReport.model_validate(data)
+    except ValidationError:
+        raise ValueError(
+            "The model returned an invalid report structure. "
+            "Please try again."
+        )
 
 
 # ---- Map-reduce path (large engagements) ---------------------------------
@@ -328,7 +338,13 @@ async def _generate_map_reduce(engagement_id: str, focus_instructions: str) -> S
 
     user_content = "\n\n".join(reduce_parts)
     data = await _call_json(REDUCE_SYSTEM_PROMPT, user_content)
-    return SecurityReport.model_validate(data)
+    try:
+        return SecurityReport.model_validate(data)
+    except ValidationError:
+        raise ValueError(
+            "The model returned an invalid report structure. "
+            "Please try again."
+        )
 
 
 # ---- Entry point ----------------------------------------------------------

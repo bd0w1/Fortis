@@ -272,7 +272,13 @@ class Orchestrator:
         messages = rag.build_chat_messages(
             engagement_id, message, history, role=effective_role, retrieval_query=retrieval_query
         )
-        return await engine.chat(messages)
+        try:
+            return await engine.chat(messages)
+        except RuntimeError:
+            return (
+                "The language model backend is unavailable or returned an error. "
+                "Check that Ollama is running and a model is available, then try again."
+            )
 
     # ---- reports ----------------------------------------------------------------
 

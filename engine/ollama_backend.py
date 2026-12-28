@@ -336,6 +336,11 @@ async def chat(
     content = _clean(content)
     if json_mode:
         content = _extract_json_text(content)
+    if not content.strip():
+        raise RuntimeError(
+            "Ollama returned an empty response. The model may have "
+            "failed to generate output."
+        )
     return content
 
 
@@ -380,6 +385,7 @@ async def chat_stream(
     model = await _ensure_model()
     payload = _build_payload(messages, temperature, json_mode=False, max_tokens=None, model=model, stream=True)
     saw_done = False
+    yielded_any = False
     try:
         async with httpx.AsyncClient(**_client_kwargs()) as client:
             async with client.stream("POST", f"{_host()}/api/chat", json=payload) as resp:
@@ -411,6 +417,8 @@ async def chat_stream(
                         )
                     content = obj.get("message", {}).get("content", "") or ""
                     if content:
+                        if content.strip():
+                            yielded_any = True
                         yield content
                     if obj.get("done") is True:
                         saw_done = True
@@ -421,6 +429,11 @@ async def chat_stream(
         raise RuntimeError(
             "Ollama stream ended without a completion marker (done: true). "
             "The response was interrupted or the server closed the stream early."
+        )
+    if not yielded_any:
+        raise RuntimeError(
+            "Ollama returned an empty response. The model may have "
+            "failed to generate output."
         )
 
 
