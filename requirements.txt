@@ -19,6 +19,10 @@ matplotlib>=3.11.2
 
 pywebview
 
+# Ollama backend (engine/ollama_backend.py) uses httpx for its async HTTP
+# client. Previously only declared in requirements-dev.txt.
+httpx
+
 # llama-cpp-python is NOT listed here: setup.ps1 / setup.sh install it
 # separately, choosing the CPU or CUDA wheel based on GPU detection. Set
 # FORTIS_LLM_BACKEND=stub to run the app without it.
