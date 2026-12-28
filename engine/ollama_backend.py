@@ -13,7 +13,8 @@ Ollama handles GPU offload internally from the driver, so no CUDA DLL
 registration or n_gpu_layers sizing is needed here. Inference is local-only:
 the host is restricted to loopback addresses to prevent cloud/external
 endpoints, and no model name is hardcoded — the model is taken from
-OLLAMA_MODEL or auto-discovered from the locally pulled set.
+FORTIS_OLLAMA_MODEL (preferred) or OLLAMA_MODEL, or auto-discovered from
+the locally pulled set.
 
 Uses httpx (async) for both the non-streaming and streaming paths. Ollama's
 streaming endpoint emits newline-delimited JSON (one JSON object per line),
@@ -29,11 +30,12 @@ from typing import AsyncIterator, Dict, List, Optional
 
 import httpx
 
+from core.config import settings
+
 logger = logging.getLogger(__name__)
 
-# ---- Configuration (env-driven; no hardcoded host/model/hardware) --------
+# ---- Configuration (centralised in core.config; no hardcoded host/model) --
 
-_DEFAULT_HOST = "http://127.0.0.1:11434"
 # Connect timeout is short (the server is local); read timeout is generous
 # because the first generation after a model load can be slow.
 _CONNECT_TIMEOUT = float(os.getenv("OLLAMA_CONNECT_TIMEOUT", "5"))
@@ -47,22 +49,23 @@ _JSON_MAX_TOKENS = 3072
 
 
 def _host() -> str:
-    """Ollama base URL. Defaults to loopback; never a remote/cloud host.
+    """Ollama base URL from centralised settings. Defaults to loopback.
 
     Normalises bare host:port values (e.g. "127.0.0.1:11434") by adding the
-    http:// scheme so users who set OLLAMA_HOST without a scheme still work.
+    http:// scheme so users who set the value without a scheme still work.
     """
-    raw = os.getenv("OLLAMA_HOST", _DEFAULT_HOST).strip().rstrip("/")
+    raw = settings.ollama_host.strip().rstrip("/")
     if not raw:
-        raw = _DEFAULT_HOST
+        raw = "http://127.0.0.1:11434"
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", raw):
         raw = "http://" + raw
     return raw
 
 
 def _model() -> Optional[str]:
-    """Requested model name, or None to auto-discover a locally pulled one."""
-    return os.getenv("OLLAMA_MODEL") or None
+    """Requested model name from centralised settings, or None to
+    auto-discover a locally pulled one."""
+    return settings.ollama_model or None
 
 
 def _timeout() -> httpx.Timeout:
@@ -244,14 +247,14 @@ def _resolve_model_name(models: List[Dict[str, object]]) -> Optional[str]:
             if m.get("name") == explicit:
                 if _is_cloud_model(m):
                     raise RuntimeError(
-                        f"OLLAMA_MODEL {explicit!r} appears to be a cloud-backed "
+                        f"Model {explicit!r} appears to be a cloud-backed "
                         "model. Only locally pulled models are supported."
                     )
                 return explicit
         raise RuntimeError(
-            f"OLLAMA_MODEL {explicit!r} is not among the locally pulled models. "
+            f"Model {explicit!r} is not among the locally pulled models. "
             "Pull it locally (e.g. `ollama pull " + explicit + "`) or unset "
-            "OLLAMA_MODEL to auto-discover."
+            "FORTIS_OLLAMA_MODEL / OLLAMA_MODEL to auto-discover."
         )
     # Auto-discovery: first local (non-cloud) model.
     for m in models:
@@ -274,7 +277,8 @@ async def _ensure_model() -> str:
     if name is None:
         raise RuntimeError(
             "No locally pulled Ollama model is available. Pull a model locally "
-            "(e.g. `ollama pull <model>`) or set OLLAMA_MODEL to a pulled name."
+            "(e.g. `ollama pull <model>`) or set FORTIS_OLLAMA_MODEL / OLLAMA_MODEL "
+            "to a pulled name."
         )
     return name
 
@@ -439,7 +443,7 @@ async def model_status() -> Optional[str]:
     if not models:
         return (
             "Ollama is running but no model is pulled. Run `ollama pull <model>` "
-            "or set OLLAMA_MODEL to a locally available model."
+            "or set FORTIS_OLLAMA_MODEL / OLLAMA_MODEL to a locally available model."
         )
     try:
         _resolve_model_name(models)

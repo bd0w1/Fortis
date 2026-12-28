@@ -1,5 +1,6 @@
 import os
 import sys
+from typing import Optional
 
 _ALLOWED_ENV_KEYS = frozenset(
     {
@@ -69,9 +70,21 @@ DATA_DIR = os.getenv("FORTIS_DATA_DIR", _default_data_dir())
 
 
 class Settings:
+    # ---- LLM backend routing ----
+    # "auto" (default) = llama when a GGUF model is present, else stub.
+    # "llama" | "stub" | "ollama" force a specific backend.
+    llm_backend: str = os.getenv("FORTIS_LLM_BACKEND", "auto")
+
+    # ---- Ollama backend ----
+    # FORTIS_OLLAMA_* take priority over the generic OLLAMA_* variables so
+    # Fortis can be pointed at a different server/model than the rest of the
+    # machine. Defaults stay local-only (loopback) with auto model discovery.
+    ollama_host: str = os.getenv("FORTIS_OLLAMA_HOST") or os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434"
+    ollama_model: Optional[str] = os.getenv("FORTIS_OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or None
+
     # ---- Engine (llama.cpp) ----
     # Models are GGUF files managed by engine/model_manager.py, stored under
-    # DATA_DIR/models. OLLAMA_* env vars are no longer used.
+    # DATA_DIR/models.
     models_dir: str = os.getenv("FORTIS_MODELS_DIR", os.path.join(DATA_DIR, "models"))
     default_model_tier: str = os.getenv("FORTIS_MODEL_TIER", "auto")
     n_ctx: int = _env_int("FORTIS_N_CTX", "8192")
