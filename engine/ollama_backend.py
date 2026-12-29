@@ -62,6 +62,24 @@ def _host() -> str:
     return raw
 
 
+def _safe_host() -> str:
+    """Host for user-facing messages: strips credentials and query strings.
+
+    A misconfigured OLLAMA_HOST may embed credentials (e.g.
+    http://user:pass@127.0.0.1:11434).  This helper returns only the
+    scheme, host and port so no secret material leaks into API responses.
+    """
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(_host())
+        netloc = p.hostname or "127.0.0.1"
+        if p.port:
+            netloc += f":{p.port}"
+        return f"{p.scheme or 'http'}://{netloc}"
+    except Exception:
+        return "http://127.0.0.1:11434"
+
+
 def _model() -> Optional[str]:
     """Requested model name from centralised settings, or None to
     auto-discover a locally pulled one."""
@@ -170,29 +188,122 @@ async def list_models() -> List[Dict[str, object]]:
     Returns a list of dicts with at least {"name": str, "size": int,
     "details": dict}. Returns [] when the server is unreachable or has no
     models. Never raises.
+
+    For callers that need to distinguish "no models" from "discovery
+    failed", use :func:`list_models_detailed` instead.
+    """
+    models, _ = await list_models_detailed()
+    return models
+
+
+async def list_models_detailed() -> tuple:
+    """Like :func:`list_models` but returns ``(models, error)``.
+
+    ``error`` is ``None`` on success (including a legitimately empty model
+    list) and a human-readable string when the /api/tags request failed
+    (HTTP error, malformed JSON, or connection failure).  This lets callers
+    distinguish "Ollama is running but has no models" from "model discovery
+    failed" without breaking the existing ``list_models()`` contract.
     """
     try:
         _assert_local_host(_host())
     except ValueError:
-        return []
+        return [], "Ollama host is not a valid loopback address."
     try:
         async with httpx.AsyncClient(**_client_kwargs()) as client:
             r = await client.get(f"{_host()}/api/tags")
             r.raise_for_status()
             data = r.json()
     except Exception:
-        return []
+        return [], "Model discovery failed: Ollama /api/tags request failed."
+    # Validate the response structure: "models" must be a list.
+    if not isinstance(data, dict):
+        return [], "Model discovery failed: unexpected response format."
+    if "models" not in data:
+        return [], "Model discovery failed: 'models' field is missing."
+    models_raw = data["models"]
+    if models_raw is None:
+        return [], "Model discovery failed: 'models' field is null."
+    if not isinstance(models_raw, list):
+        return [], "Model discovery failed: 'models' field is not a list."
     out: List[Dict[str, object]] = []
-    for m in data.get("models", []):
+    for m in models_raw:
+        if not isinstance(m, dict):
+            continue  # skip malformed entries
+        name = m.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue  # skip entries without a valid name
+        # Validate size: must be a positive integer (not bool, float, string).
+        size = m.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            size = 0  # invalid size → will be filtered by _is_cloud_model
+        details = m.get("details")
+        if not isinstance(details, dict):
+            details = {}
         out.append({
-            "name": m.get("name"),
-            "size": m.get("size", 0),
-            "details": m.get("details", {}),
+            "name": name,
+            "size": size,
+            "details": details,
             # Preserve the full raw entry so callers can inspect metadata
             # (e.g. to detect cloud-backed models) without re-fetching.
             "raw": m,
         })
-    return out
+    return out, None
+
+
+def _find_remote_indicators(obj: object, depth: int = 0) -> bool:
+    """Recursively searches a nested structure for ``remote_host`` or
+    ``remote_model`` keys with non-empty values.
+
+    Limits recursion depth to 10 to prevent excessive nesting from causing
+    stack overflow or denial-of-service. Returns True when a remote
+    indicator is found at any depth, or when the depth limit is exceeded
+    (fail closed: metadata that cannot be safely validated is treated as
+    potentially remote).
+    """
+    if depth > 10:
+        # Fail closed: if we cannot fully validate the structure, treat it
+        # as potentially remote rather than allowing it through.
+        return True
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in ("remote_host", "remote_model"):
+                if value:  # non-empty string, number, etc.
+                    return True
+            if isinstance(value, (dict, list)):
+                if _find_remote_indicators(value, depth + 1):
+                    return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                if _find_remote_indicators(item, depth + 1):
+                    return True
+    return False
+
+
+def _has_invalid_raw(obj: object, depth: int = 0) -> bool:
+    """Recursively checks whether any ``raw`` field in the structure is not
+    a dict. Returns True when a malformed ``raw`` field is found (fail closed).
+
+    A legitimate local model either has no ``raw`` field or has ``raw`` as a
+    dict. Strings, integers, booleans, floats, lists, and null values for
+    ``raw`` are all rejected.
+    """
+    if depth > 10:
+        return True  # fail closed
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key == "raw" and not isinstance(value, dict):
+                return True
+            if isinstance(value, (dict, list)):
+                if _has_invalid_raw(value, depth + 1):
+                    return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                if _has_invalid_raw(item, depth + 1):
+                    return True
+    return False
 
 
 def _is_cloud_model(entry: Dict[str, object]) -> bool:
@@ -207,26 +318,33 @@ def _is_cloud_model(entry: Dict[str, object]) -> bool:
 
     ``list_models()`` stores the full server entry under the ``"raw"`` key,
     so the remote indicators may live there rather than at the top level.
-    Both locations are checked.
+    Some Ollama versions nest the indicators even deeper (e.g.
+    ``raw.raw.remote_host``). This implementation recursively searches the
+    entire entry structure (up to depth 10) for remote indicators, so any
+    nesting level is covered.
 
-    As a secondary signal, locally pulled models carry a positive byte
+    Malformed ``raw`` fields (strings, integers, booleans, floats, lists,
+    null) are also rejected: metadata that cannot be safely validated is
+    treated as potentially remote (fail closed).
+
+    As a secondary signal, locally pulled models carry a positive integer
     ``size`` and a non-empty ``details`` dict. If locality cannot be
     established from either signal, fail safe and treat the model as remote.
     """
-    # Check remote indicators at the top level and inside the nested "raw"
-    # entry (where list_models() preserves the full server response).
-    raw = entry.get("raw")
-    if not isinstance(raw, dict):
-        raw = {}
-    remote_host = entry.get("remote_host") or raw.get("remote_host")
-    remote_model = entry.get("remote_model") or raw.get("remote_model")
-    if remote_host or remote_model:
+    # Recursively search for remote indicators at any nesting depth.
+    if _find_remote_indicators(entry):
         return True
-    # Secondary: local models have a positive size and details.
+    # Reject entries with malformed raw fields (fail closed).
+    if _has_invalid_raw(entry):
+        return True
+    # Secondary: local models have a positive integer size and details.
     size = entry.get("size")
-    details = entry.get("details")
-    if not isinstance(size, (int, float)) or size <= 0:
+    # Reject booleans (bool is a subclass of int in Python).
+    if isinstance(size, bool):
         return True
+    if not isinstance(size, int) or size <= 0:
+        return True
+    details = entry.get("details")
     if not isinstance(details, dict) or not details:
         return True
     return False
@@ -450,9 +568,11 @@ async def model_status() -> Optional[str]:
     if not await is_available():
         return (
             "Ollama is not reachable. Start the local Ollama server "
-            f"(expected at {_host()}) to use the Ollama backend."
+            f"(expected at {_safe_host()}) to use the Ollama backend."
         )
-    models = await list_models()
+    models, discovery_error = await list_models_detailed()
+    if discovery_error is not None:
+        return discovery_error
     if not models:
         return (
             "Ollama is running but no model is pulled. Run `ollama pull <model>` "
@@ -463,3 +583,124 @@ async def model_status() -> Optional[str]:
     except RuntimeError as e:
         return str(e)
     return None
+
+
+# ---- API surface (server endpoints) --------------------------------------
+
+async def get_status() -> Dict[str, object]:
+    """Structured Ollama status for the /api/ollama/status endpoint.
+
+    Reuses is_available() and list_models_detailed() so the loopback guard,
+    proxy safeguards and cloud-model detection are applied exactly as in the
+    inference path. Returns a dict with:
+      * ``available`` — bool, whether Ollama answered the availability probe,
+      * ``status`` — one of "ok", "unavailable", "no_models", "discovery_failed",
+      * ``model`` — the resolved model name (or None),
+      * ``model_count`` — number of locally usable models,
+      * ``warning`` — human-readable warning or None.
+
+    Never raises; all failure modes are reported in the dict.
+    """
+    if not await is_available():
+        return {
+            "available": False,
+            "status": "unavailable",
+            "model": None,
+            "model_count": 0,
+            "warning": (
+                "Ollama is not reachable. Start the local Ollama server "
+                f"(expected at {_safe_host()}) to use the Ollama backend."
+            ),
+        }
+    models, discovery_error = await list_models_detailed()
+    if discovery_error is not None:
+        return {
+            "available": True,
+            "status": "discovery_failed",
+            "model": None,
+            "model_count": 0,
+            "warning": discovery_error,
+        }
+    if not models:
+        return {
+            "available": True,
+            "status": "no_models",
+            "model": None,
+            "model_count": 0,
+            "warning": (
+                "Ollama is running but no model is pulled. Run `ollama pull <model>` "
+                "or set FORTIS_OLLAMA_MODEL / OLLAMA_MODEL to a locally available model."
+            ),
+        }
+    local_models = [m for m in models if not _is_cloud_model(m)]
+    if not local_models:
+        return {
+            "available": True,
+            "status": "no_models",
+            "model": None,
+            "model_count": 0,
+            "warning": (
+                "Ollama is running but no locally usable model is available. "
+                "Pull a model locally (e.g. `ollama pull <model>`)."
+            ),
+        }
+    try:
+        resolved = _resolve_model_name(models)
+    except RuntimeError as e:
+        return {
+            "available": True,
+            "status": "discovery_failed",
+            "model": None,
+            "model_count": len(local_models),
+            "warning": str(e),
+        }
+    return {
+        "available": True,
+        "status": "ok",
+        "model": resolved,
+        "model_count": len(local_models),
+        "warning": None,
+    }
+
+
+async def get_local_models() -> Dict[str, object]:
+    """Locally usable Ollama models for the /api/ollama/models endpoint.
+
+    Reuses is_available() and list_models_detailed() so the loopback guard,
+    proxy safeguards and cloud-model detection are applied exactly as in the
+    inference path. Only ``name`` and ``size`` are exposed — raw metadata
+    and sensitive configuration are never returned.
+
+    Returns a dict with:
+      * ``available`` — bool, whether Ollama answered the availability probe,
+      * ``models`` — list of ``{"name": str, "size": int}`` (empty on failure),
+      * ``error`` — human-readable error or None.
+
+    Never raises; all failure modes are reported in the dict.
+    """
+    if not await is_available():
+        return {
+            "available": False,
+            "models": [],
+            "error": (
+                "Ollama is not reachable. Start the local Ollama server "
+                f"(expected at {_safe_host()}) to use the Ollama backend."
+            ),
+        }
+    models, discovery_error = await list_models_detailed()
+    if discovery_error is not None:
+        return {
+            "available": True,
+            "models": [],
+            "error": discovery_error,
+        }
+    local_models = [
+        {"name": m["name"], "size": m["size"]}
+        for m in models
+        if not _is_cloud_model(m)
+    ]
+    return {
+        "available": True,
+        "models": local_models,
+        "error": None,
+    }

@@ -24,6 +24,7 @@ from core.main import app as core_app  # FastAPI app with all core routers
 import engine
 import engine.llama_engine
 import engine.model_manager as model_manager
+import engine.ollama_backend as ollama_backend
 from engine.hardware import detect, suggest_tier, can_use_cuda, suggest_tiers
 from server.orchestration import Orchestrator
 
@@ -138,6 +139,29 @@ async def model_select(req: SelectRequest):
     model_manager.set_selection(req.path)
     engine.llama_engine.unload()
     return {"status": "selected", "path": req.path, "n_ctx": settings.n_ctx}
+
+
+# ---- ollama -------------------------------------------------------------------
+
+@api.get("/ollama/status")
+async def ollama_status():
+    """Ollama availability and model status for the UI.
+
+    Reuses the backend's is_available() / list_models() / _resolve_model_name()
+    so the loopback guard, proxy safeguards and cloud-model detection are
+    applied exactly as in the inference path.
+    """
+    return await ollama_backend.get_status()
+
+
+@api.get("/ollama/models")
+async def ollama_models():
+    """Locally usable Ollama models (name + size only).
+
+    Cloud-backed models and entries whose locality cannot be established are
+    excluded. Raw model metadata and sensitive configuration are not exposed.
+    """
+    return await ollama_backend.get_local_models()
 
 
 # ---- reports -------------------------------------------------------------------

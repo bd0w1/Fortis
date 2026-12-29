@@ -924,3 +924,1099 @@ class TestClean:
 
     def test_whitespace_only(self):
         assert ob._clean("   \n  ") == ""
+
+
+# ---------------------------------------------------------------------------
+# 13. API surface (get_status / get_local_models)
+# ---------------------------------------------------------------------------
+
+class TestApiSurface:
+    """get_status and get_local_models expose structured status and local
+    model discovery for the /api/ollama/status and /api/ollama/models
+    endpoints. All tests run offline via httpx.MockTransport."""
+
+    # ---- get_status -------------------------------------------------------
+
+    def test_status_ok_when_model_available(self):
+        body = {"models": [{"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}}]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "ok"
+        assert result["model"] == "llama3:8b"
+        assert result["model_count"] == 1
+        assert result["warning"] is None
+
+    def test_status_unavailable(self):
+        def _handler(req):
+            raise httpx.ConnectError("refused")
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is False
+        assert result["status"] == "unavailable"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+        assert result["warning"] is not None
+        assert "not reachable" in result["warning"]
+
+    def test_status_no_models(self):
+        with _patch_client(lambda req: _json_response(200, {"models": []})):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "no_models"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+        assert result["warning"] is not None
+        assert "no model" in result["warning"]
+
+    def test_status_no_local_models_only_cloud(self):
+        body = {"models": [
+            {"name": "cloud-model", "size": 0, "details": {}, "remote_host": "cloud.example.com"},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "no_models"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+        assert result["warning"] is not None
+
+    def test_status_discovery_failed_explicit_missing(self, monkeypatch):
+        monkeypatch.setattr(ob, "_model", lambda: "missing-model")
+        body = {"models": [{"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}}]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+        assert result["model"] is None
+        assert result["model_count"] == 1
+        assert result["warning"] is not None
+        assert "missing-model" in result["warning"]
+
+    def test_status_discovery_failed_explicit_cloud(self, monkeypatch):
+        monkeypatch.setattr(ob, "_model", lambda: "cloud-model")
+        body = {"models": [
+            {"name": "cloud-model", "size": 0, "details": {}, "remote_host": "cloud.example.com"},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+        assert result["model"] is None
+        assert result["warning"] is not None
+        assert "cloud" in result["warning"].lower()
+
+    def test_status_counts_only_local_models(self):
+        body = {"models": [
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+            {"name": "cloud-model", "size": 0, "details": {}, "remote_host": "cloud.example.com"},
+            {"name": "mistral:7b", "size": 4194304, "details": {"family": "mistral"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "ok"
+        assert result["model"] == "llama3:8b"
+        assert result["model_count"] == 2
+        assert result["warning"] is None
+
+    # ---- get_local_models -------------------------------------------------
+
+    def test_models_returns_local_only(self):
+        body = {"models": [
+            {"name": "llama3:8b", "size": 4717547776, "details": {"family": "llama"}},
+            {"name": "cloud-model", "size": 0, "details": {}, "remote_host": "cloud.example.com"},
+            {"name": "mistral:7b", "size": 4194304, "details": {"family": "mistral"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["error"] is None
+        names = [m["name"] for m in result["models"]]
+        assert "llama3:8b" in names
+        assert "mistral:7b" in names
+        assert "cloud-model" not in names
+        # Only name and size are exposed, no raw metadata.
+        for m in result["models"]:
+            assert set(m.keys()) == {"name", "size"}
+            assert isinstance(m["name"], str)
+            assert isinstance(m["size"], int)
+
+    def test_models_unavailable(self):
+        def _handler(req):
+            raise httpx.ConnectError("refused")
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is False
+        assert result["models"] == []
+        assert result["error"] is not None
+        assert "not reachable" in result["error"]
+
+    def test_models_no_models(self):
+        """Empty model list is a successful discovery with no models."""
+        with _patch_client(lambda req: _json_response(200, {"models": []})):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+        assert result["error"] is None
+
+    def test_models_excludes_cloud_only(self):
+        body = {"models": [
+            {"name": "cloud-model", "size": 0, "details": {}, "remote_host": "cloud.example.com"},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+        assert result["error"] is None
+
+    def test_models_excludes_zero_size(self):
+        body = {"models": [
+            {"name": "zero-size", "size": 0, "details": {"family": "llama"}},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "zero-size" not in names
+        assert "llama3:8b" in names
+
+    def test_models_excludes_empty_details(self):
+        body = {"models": [
+            {"name": "no-details", "size": 4096, "details": {}},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "no-details" not in names
+        assert "llama3:8b" in names
+
+    def test_models_excludes_remote_in_raw(self):
+        body = {"models": [
+            {"name": "raw-cloud", "size": 4096, "details": {"family": "llama"}, "raw": {"remote_host": "cloud.example.com"}},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "raw-cloud" not in names
+        assert "llama3:8b" in names
+
+    def test_models_preserves_size(self):
+        body = {"models": [
+            {"name": "llama3:8b", "size": 4717547776, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"][0]["size"] == 4717547776
+
+
+# ---------------------------------------------------------------------------
+# 16. Cloud model validation (nested remote metadata)
+# ---------------------------------------------------------------------------
+
+class TestCloudModelValidation:
+    """Cloud models with nested remote metadata must be excluded from
+    both get_status() and get_local_models()."""
+
+    def test_status_excludes_nested_remote_host(self):
+        """A model with remote_host nested in raw must not be counted as local."""
+        body = {"models": [
+            {"name": "cloud-nested", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_host": "cloud.example.com"}},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "ok"
+        assert result["model"] == "llama3:8b"
+        # Only the local model should be counted.
+        assert result["model_count"] == 1
+
+    def test_status_excludes_nested_remote_model(self):
+        """A model with remote_model nested in raw must not be counted as local."""
+        body = {"models": [
+            {"name": "cloud-nested", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_model": True}},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "ok"
+        assert result["model"] == "llama3:8b"
+        assert result["model_count"] == 1
+
+    def test_models_excludes_nested_remote_host(self):
+        """A model with remote_host nested in raw must not appear in the list."""
+        body = {"models": [
+            {"name": "cloud-nested", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_host": "cloud.example.com"}},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "cloud-nested" not in names
+        assert "llama3:8b" in names
+
+    def test_models_excludes_nested_remote_model(self):
+        """A model with remote_model nested in raw must not appear in the list."""
+        body = {"models": [
+            {"name": "cloud-nested", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_model": True}},
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "cloud-nested" not in names
+        assert "llama3:8b" in names
+
+    def test_status_all_cloud_nested_reports_no_models(self):
+        """When all models are cloud (nested), status should be no_models."""
+        body = {"models": [
+            {"name": "cloud-1", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_host": "cloud.example.com"}},
+            {"name": "cloud-2", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_model": True}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "no_models"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+
+    def test_models_all_cloud_nested_returns_empty(self):
+        """When all models are cloud (nested), the list should be empty."""
+        body = {"models": [
+            {"name": "cloud-1", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_host": "cloud.example.com"}},
+            {"name": "cloud-2", "size": 4096, "details": {"family": "llama"},
+             "raw": {"remote_model": True}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+        assert result["error"] is None
+
+
+# ---------------------------------------------------------------------------
+# 17. Model discovery failure (HTTP 503)
+# ---------------------------------------------------------------------------
+
+class TestDiscoveryFailure:
+    """When /api/tags returns a non-200 status, the endpoints must report
+    discovery_failed (not no_models)."""
+
+    def test_status_discovery_failed_on_503(self):
+        """HTTP 503 from /api/tags must produce status=discovery_failed."""
+        def _handler(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(503, {"error": "service unavailable"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+        assert result["warning"] is not None
+        assert "discovery" in result["warning"].lower()
+
+    def test_models_discovery_failed_on_503(self):
+        """HTTP 503 from /api/tags must produce an error, not empty list."""
+        def _handler(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(503, {"error": "service unavailable"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+        assert result["error"] is not None
+        assert "discovery" in result["error"].lower()
+
+    def test_status_discovery_failed_on_500(self):
+        """HTTP 500 from /api/tags must produce status=discovery_failed."""
+        def _handler(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(500, {"error": "internal error"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+        assert result["warning"] is not None
+
+    def test_models_discovery_failed_on_500(self):
+        """HTTP 500 from /api/tags must produce an error, not empty list."""
+        def _handler(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(500, {"error": "internal error"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+        assert result["error"] is not None
+
+    def test_status_distinguishes_empty_from_discovery_failed(self):
+        """Empty models list (200) must be no_models; 503 must be discovery_failed."""
+        # Empty list (200)
+        with _patch_client(lambda req: _json_response(200, {"models": []})):
+            result_empty = asyncio.run(ob.get_status())
+        assert result_empty["status"] == "no_models"
+
+        # 503
+        def _handler_503(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(503, {"error": "unavailable"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler_503):
+            result_503 = asyncio.run(ob.get_status())
+        assert result_503["status"] == "discovery_failed"
+        # The two states must be distinguishable.
+        assert result_empty["status"] != result_503["status"]
+
+    def test_model_status_discovery_failed_on_503(self):
+        """model_status() must report discovery failure, not 'no models'."""
+        def _handler(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(503, {"error": "service unavailable"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler):
+            result = asyncio.run(ob.model_status())
+        assert result is not None
+        assert "discovery" in result.lower()
+
+
+# ---------------------------------------------------------------------------
+# 18. Malformed response handling
+# ---------------------------------------------------------------------------
+
+class TestMalformedResponses:
+    """Malformed /api/tags responses must not cause HTTP 500s or accept
+    invalid model entries."""
+
+    def test_status_models_null(self):
+        """{"models": null} is a discovery failure, not no_models."""
+        with _patch_client(lambda req: _json_response(200, {"models": None})):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+        assert result["warning"] is not None
+
+    def test_models_models_null(self):
+        """{"models": null} is a discovery failure."""
+        with _patch_client(lambda req: _json_response(200, {"models": None})):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+        assert result["error"] is not None
+
+    def test_status_models_not_list(self):
+        """{"models": "string"} is a discovery failure, not no_models."""
+        with _patch_client(lambda req: _json_response(200, {"models": "not-a-list"})):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+
+    def test_models_models_not_list(self):
+        """{"models": "string"} must not crash; should return empty list."""
+        with _patch_client(lambda req: _json_response(200, {"models": "not-a-list"})):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+
+    def test_status_missing_models_key(self):
+        """{} (no models key) is a discovery failure."""
+        with _patch_client(lambda req: _json_response(200, {})):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+        assert result["warning"] is not None
+
+    def test_models_missing_models_key(self):
+        """{} (no models key) is a discovery failure."""
+        with _patch_client(lambda req: _json_response(200, {})):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+        assert result["error"] is not None
+
+    def test_status_excludes_missing_name(self):
+        """Models without a name must be excluded."""
+        body = {"models": [
+            {"size": 4096, "details": {"family": "llama"}},  # no name
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "ok"
+        assert result["model"] == "llama3:8b"
+        assert result["model_count"] == 1
+
+    def test_models_excludes_missing_name(self):
+        """Models without a name must be excluded from the list."""
+        body = {"models": [
+            {"size": 4096, "details": {"family": "llama"}},  # no name
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "llama3:8b" in names
+        assert len(names) == 1
+
+    def test_status_excludes_non_dict_entry(self):
+        """Non-dict entries in the models list must be excluded."""
+        body = {"models": [
+            "not-a-dict",
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "ok"
+        assert result["model"] == "llama3:8b"
+        assert result["model_count"] == 1
+
+    def test_models_excludes_non_dict_entry(self):
+        """Non-dict entries in the models list must be excluded from the list."""
+        body = {"models": [
+            "not-a-dict",
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "llama3:8b" in names
+        assert len(names) == 1
+
+    def test_status_excludes_null_entry(self):
+        """Null entries in the models list must be excluded."""
+        body = {"models": [
+            None,
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "ok"
+        assert result["model"] == "llama3:8b"
+        assert result["model_count"] == 1
+
+    def test_models_excludes_null_entry(self):
+        """Null entries in the models list must be excluded from the list."""
+        body = {"models": [
+            None,
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "llama3:8b" in names
+        assert len(names) == 1
+
+    def test_list_models_detailed_null_models(self):
+        """{"models": null} is a discovery failure."""
+        with _patch_client(lambda req: _json_response(200, {"models": None})):
+            models, error = asyncio.run(ob.list_models_detailed())
+        assert models == []
+        assert error is not None
+
+    def test_list_models_detailed_missing_models_key(self):
+        """{} (no models key) is a discovery failure."""
+        with _patch_client(lambda req: _json_response(200, {})):
+            models, error = asyncio.run(ob.list_models_detailed())
+        assert models == []
+        assert error is not None
+
+    def test_list_models_detailed_non_list_models(self):
+        """list_models_detailed must handle {"models": "string"} gracefully."""
+        with _patch_client(lambda req: _json_response(200, {"models": "bad"})):
+            models, error = asyncio.run(ob.list_models_detailed())
+        assert models == []
+        assert error is not None
+
+    def test_list_models_detailed_excludes_invalid_entries(self):
+        """list_models_detailed must exclude entries without a name."""
+        body = {"models": [
+            {"size": 4096, "details": {"family": "llama"}},  # no name
+            {"name": "llama3:8b", "size": 4096, "details": {"family": "llama"}},
+            None,
+            "not-a-dict",
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            models, error = asyncio.run(ob.list_models_detailed())
+        assert error is None
+        assert len(models) == 1
+        assert models[0]["name"] == "llama3:8b"
+
+
+# ---------------------------------------------------------------------------
+# 19. Sensitive configuration disclosure
+# ---------------------------------------------------------------------------
+
+class TestSensitiveConfigDisclosure:
+    """Credentials in the Ollama host URL must never appear in endpoint
+    responses."""
+
+    def test_status_no_credentials_in_warning(self, monkeypatch):
+        """A host URL with embedded credentials must not leak them."""
+        monkeypatch.setattr(ob, "_host", lambda: "http://user:pass123@127.0.0.1:11434")
+        monkeypatch.setattr(ob, "_safe_host", lambda: "http://127.0.0.1:11434")
+
+        def _handler(req):
+            raise httpx.ConnectError("refused")
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is False
+        assert result["status"] == "unavailable"
+        warning = result["warning"] or ""
+        assert "pass123" not in warning
+        assert "user:" not in warning
+        assert "127.0.0.1:11434" in warning
+
+    def test_models_no_credentials_in_error(self, monkeypatch):
+        """A host URL with embedded credentials must not leak them."""
+        monkeypatch.setattr(ob, "_host", lambda: "http://admin:secret@127.0.0.1:11434")
+        monkeypatch.setattr(ob, "_safe_host", lambda: "http://127.0.0.1:11434")
+
+        def _handler(req):
+            raise httpx.ConnectError("refused")
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is False
+        error = result["error"] or ""
+        assert "secret" not in error
+        assert "admin:" not in error
+        assert "127.0.0.1:11434" in error
+
+    def test_status_no_raw_exception_details(self):
+        """Connection errors must not leak raw exception details."""
+        def _handler(req):
+            raise httpx.ConnectError("connection refused to http://10.0.0.1:9999 (token=abc)")
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is False
+        warning = result["warning"] or ""
+        assert "10.0.0.1" not in warning
+        assert "token=abc" not in warning
+        assert "refused" not in warning
+
+    def test_models_no_raw_exception_details(self):
+        """Connection errors must not leak raw exception details."""
+        def _handler(req):
+            raise httpx.ConnectError("connection refused to http://10.0.0.1:9999 (token=abc)")
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is False
+        error = result["error"] or ""
+        assert "10.0.0.1" not in error
+        assert "token=abc" not in error
+        assert "refused" not in error
+
+    def test_status_no_credentials_in_discovery_error(self, monkeypatch):
+        """Discovery errors must not leak credentials from the host URL."""
+        monkeypatch.setattr(ob, "_host", lambda: "http://user:pass@127.0.0.1:11434")
+        monkeypatch.setattr(ob, "_safe_host", lambda: "http://127.0.0.1:11434")
+
+        def _handler(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(503, {"error": "unavailable"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_status())
+        assert result["available"] is True
+        assert result["status"] == "discovery_failed"
+        warning = result["warning"] or ""
+        assert "pass" not in warning
+        assert "user:" not in warning
+
+    def test_models_no_credentials_in_discovery_error(self, monkeypatch):
+        """Discovery errors must not leak credentials from the host URL."""
+        monkeypatch.setattr(ob, "_host", lambda: "http://user:pass@127.0.0.1:11434")
+        monkeypatch.setattr(ob, "_safe_host", lambda: "http://127.0.0.1:11434")
+
+        def _handler(req):
+            if req.url.path == "/api/version":
+                return _json_response(200, {"version": "0.5.0"})
+            if req.url.path == "/api/tags":
+                return _json_response(503, {"error": "unavailable"})
+            return _json_response(404, {"error": "unknown"})
+        with _patch_client(_handler):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        error = result["error"] or ""
+        assert "pass" not in error
+        assert "user:" not in error
+
+    def test_safe_host_strips_credentials(self):
+        """_safe_host must strip userinfo from the URL."""
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(ob, "_host", lambda: "http://user:pass@127.0.0.1:11434")
+        safe = ob._safe_host()
+        assert "user" not in safe
+        assert "pass" not in safe
+        assert "127.0.0.1:11434" in safe
+        monkeypatch.undo()
+
+    def test_safe_host_preserves_normal_url(self):
+        """_safe_host must preserve a normal URL without credentials."""
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(ob, "_host", lambda: "http://127.0.0.1:11434")
+        safe = ob._safe_host()
+        assert safe == "http://127.0.0.1:11434"
+        monkeypatch.undo()
+
+    # ---- Deeply nested cloud model detection --------------------------------
+
+    def test_status_excludes_deeply_nested_remote_host(self):
+        """remote_host nested 3+ levels deep must be detected."""
+        body = {"models": [
+            {"name": "deep-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama",
+                         "raw": {"raw": {"remote_host": "cloud.example.com"}}}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_deeply_nested_remote_model(self):
+        """remote_model nested 3+ levels deep must be detected."""
+        body = {"models": [
+            {"name": "deep-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama",
+                         "raw": {"raw": {"remote_model": "cloud-model"}}}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_excludes_nested_in_details(self):
+        """remote_host inside details dict must be detected."""
+        body = {"models": [
+            {"name": "nested-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "remote_host": "cloud.example.com"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_nested_in_details(self):
+        """remote_model inside details dict must be detected."""
+        body = {"models": [
+            {"name": "nested-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "remote_model": "cloud-model"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_excludes_nested_in_raw_list(self):
+        """remote_host inside a list within raw must be detected."""
+        body = {"models": [
+            {"name": "list-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"raw": {"endpoints": [{"remote_host": "cloud.example.com"}]}}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_nested_in_raw_list(self):
+        """remote_model inside a list within raw must be detected."""
+        body = {"models": [
+            {"name": "list-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"raw": {"endpoints": [{"remote_model": "cloud-model"}]}}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_excludes_excessive_nesting(self):
+        """Excessive nesting (depth > 10) must fail closed — model is rejected."""
+        # Build a deeply nested structure with remote_host at depth 15.
+        nested = {"remote_host": "cloud.example.com"}
+        for _ in range(15):
+            nested = {"raw": nested}
+        body = {"models": [
+            {"name": "deep-nest", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": nested},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        # Fail closed: excessive nesting means the model cannot be validated
+        # as local, so it must be rejected (not listed, not selected).
+        assert result["status"] == "no_models"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+
+    def test_status_excludes_excessive_nesting_remote_model(self):
+        """remote_model at depth 12 must also be rejected (fail closed)."""
+        nested = {"remote_model": "cloud-model"}
+        for _ in range(12):
+            nested = {"raw": nested}
+        body = {"models": [
+            {"name": "deep-nest-rm", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": nested},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+
+    def test_models_excludes_excessive_nesting(self):
+        """Excessive nesting must result in empty model list."""
+        nested = {"remote_host": "cloud.example.com"}
+        for _ in range(25):
+            nested = {"raw": nested}
+        body = {"models": [
+            {"name": "deep-nest", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": nested},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["available"] is True
+        assert result["models"] == []
+
+    def test_resolve_model_name_rejects_excessive_nesting(self):
+        """_resolve_model_name must not select a model with excessive nesting."""
+        nested = {"remote_host": "cloud.example.com"}
+        for _ in range(15):
+            nested = {"raw": nested}
+        models = [
+            {"name": "deep-nest", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": nested},
+        ]
+        # _is_cloud_model must return True (fail closed)
+        assert ob._is_cloud_model(models[0]) is True
+        # _resolve_model_name should return None (no usable local model)
+        import core.config as cfg
+        old = cfg.settings.ollama_model
+        try:
+            cfg.settings.ollama_model = None
+            assert ob._resolve_model_name(models) is None
+        finally:
+            cfg.settings.ollama_model = old
+
+    # ---- Malformed raw metadata (fail closed) --------------------------------
+
+    def test_models_rejects_string_raw(self):
+        """A model with raw as a string must be rejected (fail closed)."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_rejects_string_raw(self):
+        """A model with raw as a string must not be selected as local."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+        assert result["model"] is None
+        assert result["model_count"] == 0
+
+    def test_models_rejects_integer_raw(self):
+        """A model with raw as an integer must be rejected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": 42},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_models_rejects_boolean_raw(self):
+        """A model with raw as a boolean must be rejected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": True},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_models_rejects_float_raw(self):
+        """A model with raw as a float must be rejected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": 3.14},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_models_rejects_list_raw(self):
+        """A model with raw as a list must be rejected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": [1, 2, 3]},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_models_rejects_null_raw(self):
+        """A model with raw as null must be rejected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": None},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_models_rejects_nested_string_raw(self):
+        """A model with nested raw as a string must be rejected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"raw": "oops"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_models_rejects_nested_null_raw(self):
+        """A model with nested raw as null must be rejected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"raw": None}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_models_accepts_valid_dict_raw(self):
+        """A model with raw as a valid dict must be accepted."""
+        body = {"models": [
+            {"name": "good-model", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"parameter_size": "8B", "quantization_level": "Q4_0"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert len(result["models"]) == 1
+        assert result["models"][0]["name"] == "good-model"
+
+    def test_models_accepts_no_raw_field(self):
+        """A model without a raw field must be accepted."""
+        body = {"models": [
+            {"name": "no-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert len(result["models"]) == 1
+        assert result["models"][0]["name"] == "no-raw"
+
+    def test_models_malformed_raw_does_not_block_valid_models(self):
+        """Malformed raw entries must not prevent valid models from being listed."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+            {"name": "good-model", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        names = [m["name"] for m in result["models"]]
+        assert "bad-raw" not in names
+        assert "good-model" in names
+
+    def test_status_malformed_raw_does_not_block_valid_models(self):
+        """Malformed raw entries must not prevent valid models from being selected."""
+        body = {"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+            {"name": "good-model", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "ok"
+        assert result["model"] == "good-model"
+        assert result["model_count"] == 1
+
+    def test_resolve_model_name_rejects_string_raw(self):
+        """_resolve_model_name must not select a model with string raw."""
+        models = [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+        ]
+        assert ob._is_cloud_model(models[0]) is True
+        import core.config as cfg
+        old = cfg.settings.ollama_model
+        try:
+            cfg.settings.ollama_model = None
+            assert ob._resolve_model_name(models) is None
+        finally:
+            cfg.settings.ollama_model = old
+
+    def test_resolve_model_name_rejects_nested_string_raw(self):
+        """_resolve_model_name must not select a model with nested string raw."""
+        models = [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"raw": "oops"}},
+        ]
+        assert ob._is_cloud_model(models[0]) is True
+        import core.config as cfg
+        old = cfg.settings.ollama_model
+        try:
+            cfg.settings.ollama_model = None
+            assert ob._resolve_model_name(models) is None
+        finally:
+            cfg.settings.ollama_model = old
+
+    # ---- Invalid model sizes -------------------------------------------------
+
+    def test_status_excludes_boolean_size(self):
+        """Boolean size (True/False) must be rejected."""
+        body = {"models": [
+            {"name": "bool-size", "size": True, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_boolean_size(self):
+        """Boolean size (True/False) must be rejected."""
+        body = {"models": [
+            {"name": "bool-size", "size": False, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_excludes_float_size(self):
+        """Float size must be rejected (must be integer)."""
+        body = {"models": [
+            {"name": "float-size", "size": 4.7, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_float_size(self):
+        """Float size must be rejected (must be integer)."""
+        body = {"models": [
+            {"name": "float-size", "size": 4.7, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_excludes_string_size(self):
+        """String size must be rejected."""
+        body = {"models": [
+            {"name": "string-size", "size": "4700000000", "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_string_size(self):
+        """String size must be rejected."""
+        body = {"models": [
+            {"name": "string-size", "size": "4700000000", "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_excludes_negative_size(self):
+        """Negative size must be rejected."""
+        body = {"models": [
+            {"name": "neg-size", "size": -1, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_negative_size(self):
+        """Negative size must be rejected."""
+        body = {"models": [
+            {"name": "neg-size", "size": -1, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_excludes_missing_size(self):
+        """Missing size must be rejected."""
+        body = {"models": [
+            {"name": "no-size", "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "no_models"
+
+    def test_models_excludes_missing_size(self):
+        """Missing size must be rejected."""
+        body = {"models": [
+            {"name": "no-size", "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == []
+
+    def test_status_accepts_valid_integer_size(self):
+        """Valid positive integer size must be accepted."""
+        body = {"models": [
+            {"name": "valid-model", "size": 4_700_000_000, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_status())
+        assert result["status"] == "ok"
+        assert result["model"] == "valid-model"
+
+    def test_models_accepts_valid_integer_size(self):
+        """Valid positive integer size must be accepted."""
+        body = {"models": [
+            {"name": "valid-model", "size": 4_700_000_000, "details": {"family": "llama"}},
+        ]}
+        with _patch_client(lambda req: _json_response(200, body)):
+            result = asyncio.run(ob.get_local_models())
+        assert result["models"] == [{"name": "valid-model", "size": 4_700_000_000}]

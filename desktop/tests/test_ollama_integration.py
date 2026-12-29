@@ -908,3 +908,646 @@ class TestEnvLoadingOrder:
             assert os.environ.get("FORTIS_TEST_SINGLE") == "hello world"
         finally:
             os.environ.pop("FORTIS_TEST_SINGLE", None)
+
+
+# ---------------------------------------------------------------------------
+# FastAPI endpoint tests (Phase 4b)
+# ---------------------------------------------------------------------------
+
+def _endpoint_handler_for(tags_response, version_response=None):
+    """Build a transport handler for the FastAPI endpoint tests.
+
+    tags_response: httpx.Response or Exception for /api/tags
+    version_response: httpx.Response or Exception for /api/version
+    """
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/version":
+            if isinstance(version_response, Exception):
+                raise version_response
+            if version_response is not None:
+                return version_response
+            return httpx.Response(200, json={"version": "0.9.0"})
+        if path == "/api/tags":
+            if isinstance(tags_response, Exception):
+                raise tags_response
+            return tags_response
+        return httpx.Response(404)
+    return _handler
+
+
+def _make_test_client(monkeypatch, tags_response, version_response=None):
+    """Build a TestClient with the ollama backend's HTTP client mocked."""
+    from fastapi.testclient import TestClient
+    import server.app as app_module
+
+    handler = _endpoint_handler_for(tags_response, version_response)
+    transport = httpx.MockTransport(handler)
+
+    class _MockAsyncClient(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = transport
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(ob.httpx, "AsyncClient", _MockAsyncClient)
+    return TestClient(app_module.app)
+
+
+class TestOllamaStatusEndpoint:
+    """GET /api/ollama/status — FastAPI endpoint tests."""
+
+    def test_status_ok(self, monkeypatch):
+        """Reachable Ollama with a local model → status ok."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "llama3:8b", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["status"] == "ok"
+        assert data["model"] == "llama3:8b"
+        assert data["model_count"] == 1
+        assert data["warning"] is None
+
+    def test_status_unavailable(self, monkeypatch):
+        """Ollama unreachable → status unavailable."""
+        err = httpx.ConnectError("connection refused")
+        client = _make_test_client(monkeypatch, err, err)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is False
+        assert data["status"] == "unavailable"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+        assert data["warning"] is not None
+
+    def test_status_no_models(self, monkeypatch):
+        """Reachable but no models → status no_models."""
+        tags = httpx.Response(200, json={"models": []})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["status"] == "no_models"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+
+    def test_status_discovery_failed(self, monkeypatch):
+        """Ollama reachable but /api/tags returns 503 → discovery_failed."""
+        tags = httpx.Response(503, json={"error": "service unavailable"})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["status"] == "discovery_failed"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+        assert data["warning"] is not None
+
+    def test_status_no_credentials_in_warning(self, monkeypatch):
+        """Credentials in the configured host URL must not appear in warnings."""
+        tags = httpx.Response(503, json={"error": "service unavailable"})
+        client = _make_test_client(monkeypatch, tags)
+        # Simulate a misconfigured host with embedded credentials
+        monkeypatch.setattr(ob, "_host", lambda: "http://user:pass@127.0.0.1:11434")
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "user:pass" not in body
+
+    def test_status_no_raw_metadata(self, monkeypatch):
+        """Response must not contain raw model metadata."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "llama3:8b", "size": 4_700_000_000,
+             "details": {"family": "llama", "parameter_size": "8B"},
+             "digest": "abc123", "modified_at": "2025-01-01T00:00:00Z"},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "digest" not in body
+        assert "modified_at" not in body
+        assert "parameter_size" not in body
+
+
+class TestOllamaModelsEndpoint:
+    """GET /api/ollama/models — FastAPI endpoint tests."""
+
+    def test_models_ok(self, monkeypatch):
+        """Reachable Ollama with local models → 200 with models list."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "llama3:8b", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+            {"name": "mistral:7b", "size": 4_100_000_000,
+             "details": {"family": "mistral"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert len(data["models"]) == 2
+        assert data["models"][0]["name"] == "llama3:8b"
+        assert data["models"][0]["size"] == 4_700_000_000
+        assert data["models"][1]["name"] == "mistral:7b"
+        assert data["error"] is None
+
+    def test_models_unavailable(self, monkeypatch):
+        """Ollama unreachable → 200 with available=False."""
+        err = httpx.ConnectError("connection refused")
+        client = _make_test_client(monkeypatch, err, err)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is False
+        assert data["models"] == []
+        assert data["error"] is not None
+
+    def test_models_discovery_failed(self, monkeypatch):
+        """Ollama reachable but /api/tags returns 503 → discovery_failed."""
+        tags = httpx.Response(503, json={"error": "service unavailable"})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["models"] == []
+        assert data["error"] is not None
+
+    def test_models_excludes_cloud(self, monkeypatch):
+        """Cloud models are excluded from the response."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "llama3:8b", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+            {"name": "cloud-model", "size": 0,
+             "details": {}, "remote_host": "https://cloud.example.com"},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        names = [m["name"] for m in data["models"]]
+        assert "llama3:8b" in names
+        assert "cloud-model" not in names
+
+    def test_models_excludes_nested_remote(self, monkeypatch):
+        """Models with nested remote metadata are excluded."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "local-model", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+            {"name": "remote-model", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"remote_host": "https://cloud.example.com",
+                      "remote_model": "remote"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        names = [m["name"] for m in data["models"]]
+        assert "local-model" in names
+        assert "remote-model" not in names
+
+    def test_models_null_models_field(self, monkeypatch):
+        """Ollama returns {"models": null} → discovery_failed."""
+        tags = httpx.Response(200, json={"models": None})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["models"] == []
+        assert data["error"] is not None
+
+    def test_models_missing_models_field(self, monkeypatch):
+        """Ollama returns {} (no models key) → discovery_failed."""
+        tags = httpx.Response(200, json={})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["models"] == []
+        assert data["error"] is not None
+
+    def test_status_null_models_field(self, monkeypatch):
+        """Ollama returns {"models": null} → discovery_failed status."""
+        tags = httpx.Response(200, json={"models": None})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["status"] == "discovery_failed"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+        assert data["warning"] is not None
+
+    def test_status_missing_models_field(self, monkeypatch):
+        """Ollama returns {} (no models key) → discovery_failed status."""
+        tags = httpx.Response(200, json={})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["available"] is True
+        assert data["status"] == "discovery_failed"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+        assert data["warning"] is not None
+
+    def test_models_missing_name_excluded(self, monkeypatch):
+        """Models with missing names are excluded."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "valid-model", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+            {"size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        names = [m["name"] for m in data["models"]]
+        assert "valid-model" in names
+        assert len(data["models"]) == 1
+
+    def test_models_no_raw_metadata(self, monkeypatch):
+        """Response must not contain raw model metadata."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "llama3:8b", "size": 4_700_000_000,
+             "details": {"family": "llama", "parameter_size": "8B"},
+             "digest": "abc123", "modified_at": "2025-01-01T00:00:00Z"},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "digest" not in body
+        assert "modified_at" not in body
+        assert "parameter_size" not in body
+        assert "raw" not in body
+
+    def test_models_no_credentials_in_error(self, monkeypatch):
+        """Credentials in the configured host URL must not appear in errors."""
+        tags = httpx.Response(503, json={"error": "service unavailable"})
+        client = _make_test_client(monkeypatch, tags)
+        monkeypatch.setattr(ob, "_host", lambda: "http://user:pass@127.0.0.1:11434")
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        body = resp.text
+        assert "user:pass" not in body
+
+    # ---- Deeply nested cloud model detection (endpoint level) ---------------
+
+    def test_models_excludes_deeply_nested_remote_host(self, monkeypatch):
+        """remote_host nested 3+ levels deep must be excluded."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "deep-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama",
+                         "raw": {"raw": {"remote_host": "cloud.example.com"}}}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_excludes_nested_in_details(self, monkeypatch):
+        """remote_host inside details dict must be excluded."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "nested-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "remote_host": "cloud.example.com"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_status_excludes_deeply_nested_remote_model(self, monkeypatch):
+        """remote_model nested 3+ levels deep must be excluded from status."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "deep-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama",
+                         "raw": {"raw": {"remote_model": "cloud-model"}}}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "no_models"
+
+    def test_models_excludes_excessive_nesting_remote_host(self, monkeypatch):
+        """remote_host at depth 10 must be rejected (fail closed)."""
+        nested = {"remote_host": "cloud.example.com"}
+        for _ in range(10):
+            nested = {"raw": nested}
+        tags = httpx.Response(200, json={"models": [
+            {"name": "excessive-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "raw": nested}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_excludes_excessive_nesting_remote_model(self, monkeypatch):
+        """remote_model at depth 12 must be rejected (fail closed)."""
+        nested = {"remote_model": "cloud-model"}
+        for _ in range(12):
+            nested = {"raw": nested}
+        tags = httpx.Response(200, json={"models": [
+            {"name": "excessive-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "raw": nested}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_excludes_excessive_nesting_depth_25(self, monkeypatch):
+        """remote_host at depth 25 must be rejected (fail closed)."""
+        nested = {"remote_host": "cloud.example.com"}
+        for _ in range(25):
+            nested = {"raw": nested}
+        tags = httpx.Response(200, json={"models": [
+            {"name": "excessive-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "raw": nested}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_status_excludes_excessive_nesting_remote_host(self, monkeypatch):
+        """remote_host at depth 10 must be rejected from status (fail closed)."""
+        nested = {"remote_host": "cloud.example.com"}
+        for _ in range(10):
+            nested = {"raw": nested}
+        tags = httpx.Response(200, json={"models": [
+            {"name": "excessive-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "raw": nested}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "no_models"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+
+    def test_status_excludes_excessive_nesting_remote_model(self, monkeypatch):
+        """remote_model at depth 12 must be rejected from status (fail closed)."""
+        nested = {"remote_model": "cloud-model"}
+        for _ in range(12):
+            nested = {"raw": nested}
+        tags = httpx.Response(200, json={"models": [
+            {"name": "excessive-cloud", "size": 4_700_000_000,
+             "details": {"family": "llama", "raw": nested}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "no_models"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+
+    # ---- Malformed raw metadata (endpoint level) -----------------------------
+
+    def test_models_rejects_string_raw(self, monkeypatch):
+        """A model with raw as a string must be rejected (fail closed)."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_status_rejects_string_raw(self, monkeypatch):
+        """A model with raw as a string must not be selected as local."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "no_models"
+        assert data["model"] is None
+        assert data["model_count"] == 0
+
+    def test_models_rejects_integer_raw(self, monkeypatch):
+        """A model with raw as an integer must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": 42},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_rejects_boolean_raw(self, monkeypatch):
+        """A model with raw as a boolean must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": True},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_rejects_float_raw(self, monkeypatch):
+        """A model with raw as a float must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": 3.14},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_rejects_list_raw(self, monkeypatch):
+        """A model with raw as a list must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": [1, 2, 3]},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_rejects_null_raw(self, monkeypatch):
+        """A model with raw as null must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": None},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_rejects_nested_string_raw(self, monkeypatch):
+        """A model with nested raw as a string must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"raw": "oops"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_accepts_valid_dict_raw(self, monkeypatch):
+        """A model with raw as a valid dict must be accepted."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "good-model", "size": 4_700_000_000,
+             "details": {"family": "llama"},
+             "raw": {"parameter_size": "8B", "quantization_level": "Q4_0"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data["models"]) == 1
+        assert data["models"][0]["name"] == "good-model"
+
+    def test_models_accepts_no_raw_field(self, monkeypatch):
+        """A model without a raw field must be accepted."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "no-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data["models"]) == 1
+        assert data["models"][0]["name"] == "no-raw"
+
+    def test_models_malformed_raw_does_not_block_valid_models(self, monkeypatch):
+        """Malformed raw entries must not prevent valid models from being listed."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+            {"name": "good-model", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        names = [m["name"] for m in data["models"]]
+        assert "bad-raw" not in names
+        assert "good-model" in names
+
+    def test_status_malformed_raw_does_not_block_valid_models(self, monkeypatch):
+        """Malformed raw entries must not prevent valid models from being selected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bad-raw", "size": 4_700_000_000,
+             "details": {"family": "llama"}, "raw": "oops"},
+            {"name": "good-model", "size": 4_700_000_000,
+             "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert data["model"] == "good-model"
+        assert data["model_count"] == 1
+
+    # ---- Invalid model sizes (endpoint level) --------------------------------
+
+    def test_models_excludes_boolean_size(self, monkeypatch):
+        """Boolean size must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "bool-size", "size": True, "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_excludes_float_size(self, monkeypatch):
+        """Float size must be rejected (must be integer)."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "float-size", "size": 4.7, "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_excludes_string_size(self, monkeypatch):
+        """String size must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "string-size", "size": "4700000000", "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_excludes_negative_size(self, monkeypatch):
+        """Negative size must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "neg-size", "size": -1, "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_excludes_missing_size(self, monkeypatch):
+        """Missing size must be rejected."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "no-size", "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == []
+
+    def test_models_accepts_valid_integer_size(self, monkeypatch):
+        """Valid positive integer size must be accepted."""
+        tags = httpx.Response(200, json={"models": [
+            {"name": "valid-model", "size": 4_700_000_000, "details": {"family": "llama"}},
+        ]})
+        client = _make_test_client(monkeypatch, tags)
+        resp = client.get("/api/ollama/models")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"] == [{"name": "valid-model", "size": 4_700_000_000}]
