@@ -25,6 +25,9 @@ import tempfile
 
 _tmp = tempfile.mkdtemp(prefix="fortis-test-")
 
+# Keep writable state isolated during collection, even with inherited overrides.
+os.environ["FORTIS_DATA_DIR"] = _tmp
+os.environ["FORTIS_MODELS_DIR"] = os.path.join(_tmp, "models")
 os.environ["EMBEDDING_BACKEND"] = "hash-stub"
 os.environ["DB_PATH"] = os.path.join(_tmp, "engagements.sqlite3")
 os.environ["CHROMA_PERSIST_DIR"] = os.path.join(_tmp, "chroma")
@@ -37,6 +40,17 @@ os.environ["RAG_LEVEL"] = "standard"
 os.environ["RERANK_BACKEND"] = "none"
 
 import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolated_model_storage(tmp_path, monkeypatch):
+    """Use fresh storage per test, including when settings were imported early."""
+    from core.config import settings
+
+    models = tmp_path / "models"
+    models.mkdir()
+    monkeypatch.setenv("FORTIS_MODELS_DIR", str(models))
+    monkeypatch.setattr(settings, "models_dir", str(models))
 
 
 @pytest.fixture

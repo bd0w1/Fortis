@@ -3,7 +3,6 @@ Tests for model tiers catalog, hardware-based tier suggestions, and role plumbin
 All tests are offline: monkeypatched HF API calls, temp directories for models.
 """
 import os
-import tempfile
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -77,11 +76,9 @@ def test_suggest_tier_wrapper_equals_chat_role():
 # ---- current_tier / tier_status / list_local_models tests -------------------
 
 @pytest.fixture
-def temp_models_dir(monkeypatch):
+def temp_models_dir():
     from core.config import settings
-    tmpdir = tempfile.mkdtemp(prefix="fortis-test-models-")
-    monkeypatch.setattr(settings, "models_dir", tmpdir)
-    yield tmpdir
+    return settings.models_dir
 
 
 def test_list_local_models_recursive(temp_models_dir):
@@ -385,42 +382,65 @@ def test_orchestrator_chat_turn_role_passes_to_chat(monkeypatch):
 
 # ---- /api/model/select n_ctx test -------------------------------------------
 
-def test_model_select_sets_n_ctx_from_tier(monkeypatch):
+def test_model_select_sets_n_ctx_from_tier(monkeypatch, temp_models_dir):
     from server.app import app
     from fastapi.testclient import TestClient
     from core.config import settings
-    import engine.model_manager as model_manager
-    import tempfile
-    import os
-    
-    original_n_ctx = settings.n_ctx
-    
-    tmpdir = tempfile.mkdtemp(prefix="fortis-test-select-")
-    fake_model = os.path.join(tmpdir, "Llama-3.1-8B-Q3_K_M-GGUF.gguf")
+    from engine import model_manager
+
+    monkeypatch.setattr(settings, "n_ctx", 8192)
+    fake_model = os.path.join(temp_models_dir, "Llama-3.1-8B-Q3_K_M-GGUF.gguf")
     with open(fake_model, "wb") as f:
         f.write(b"fake 8b llama")
-    
-    def mock_list_local_models():
-        return [{"path": fake_model, "name": "Llama-3.1-8B-Q3_K_M-GGUF.gguf", "size_gb": 3.9}]
-    
-    monkeypatch.setattr(model_manager, "list_local_models", mock_list_local_models)
-    
-    captured_n_ctx = {}
-    
-    original_set_selection = model_manager.set_selection
-    
-    def capture_set_selection(path):
-        original_set_selection(path)
-        captured_n_ctx["n_ctx"] = model_manager.TIERS.get("8b-llama", {}).get("n_ctx", 8192)
-    
-    monkeypatch.setattr(model_manager, "set_selection", capture_set_selection)
-    
+
     with TestClient(app) as client:
         resp = client.post("/api/model/select", json={"tier": "8b-llama"})
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "selected"
-    
-    assert captured_n_ctx.get("n_ctx") == 12288
-    
-    settings.n_ctx = original_n_ctx
+        assert data["path"] == fake_model
+        assert data["n_ctx"] == settings.n_ctx == model_manager.TIERS["8b-llama"]["n_ctx"] == 12288
+
+    assert model_manager.current_selection() == fake_model
+    assert os.path.isfile(os.path.join(temp_models_dir, "active_model.json"))
+
+
+@pytest.mark.parametrize("tier", ["2b", "4b"])
+@pytest.mark.parametrize("separator", ["-", "_"])
+def test_tier_alternative_patterns(tmp_path, tier, separator):
+    from engine import model_manager as mm
+    from core.config import settings
+    from pathlib import Path
+
+    assert Path(settings.models_dir) == tmp_path / "models"
+    model = Path(settings.models_dir) / f"Qwen3.5{separator}{tier.upper()}-Q4_K_M.gguf"
+    model.touch()
+    status = mm.tier_status()
+    assert status[tier]["downloaded"] and not status[tier]["active"]
+    assert not status["2b" if tier == "4b" else "4b"]["downloaded"]
+    mm.set_selection(str(model))
+    assert mm.current_tier() == tier
+    assert mm.tier_status()[tier]["active"]
+
+
+def test_selection_follows_models_dir(tmp_path, monkeypatch):
+    from core.config import settings
+    from engine import model_manager as mm
+
+    first = tmp_path / "models" / "original.gguf"
+    first.touch()
+    mm.set_selection(str(first))
+    state = first.parent / "active_model.json"
+    original = state.read_bytes()
+    with monkeypatch.context() as patcher:
+        other = tmp_path / "other"
+        other.mkdir()
+        patcher.setattr(settings, "models_dir", str(other))
+        assert mm.current_selection() is None
+        second = other / "other.gguf"
+        second.touch()
+        mm.set_selection(str(second))
+        assert mm.current_selection() == str(second)
+        assert (other / "active_model.json").is_file()
+    assert state.read_bytes() == original
+    assert mm.current_selection() == str(first)

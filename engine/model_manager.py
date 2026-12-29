@@ -122,17 +122,21 @@ TIERS: Dict[str, dict] = {
     },
 }
 
-_STATE_FILE = os.path.join(settings.models_dir, "active_model.json")
 _DOWNLOADING: dict = {"tier": None, "progress": 0.0, "error": None, "done": True}
 _LOCK = threading.Lock()
 
 
 # ---- Active model state ---------------------------------------------------
 
+def _state_file() -> str:
+    """Keep selection reads and writes in the same directory as model discovery."""
+    return os.path.join(settings.models_dir, "active_model.json")
+
+
 def current_selection() -> Optional[str]:
     """Absolute path of the selected GGUF, if it exists on disk."""
     try:
-        with open(_STATE_FILE) as f:
+        with open(_state_file()) as f:
             path = json.load(f).get("path")
         if path and os.path.isfile(path):
             return path
@@ -153,7 +157,7 @@ def current_tier() -> Optional[str]:
 
 
 def set_selection(path: str) -> None:
-    with open(_STATE_FILE, "w") as f:
+    with open(_state_file(), "w") as f:
         json.dump({"path": os.path.abspath(path)}, f)
 
 
@@ -182,7 +186,7 @@ def tier_status() -> dict:
     sel = active and os.path.basename(active).lower()
     out = {}
     for tier_id, info in TIERS.items():
-        downloaded = any(all(m in name for m in info["match"]) for name in local)
+        downloaded = any(pattern in name for name in local for pattern in info["match"])
         active_match = False
         if sel and downloaded:
             active_match = any(m in sel for m in info["match"])
@@ -266,6 +270,6 @@ def remove_model(path: str) -> None:
         pass
     if current_selection() == path:
         try:
-            os.remove(_STATE_FILE)
+            os.remove(_state_file())
         except OSError:
             pass
