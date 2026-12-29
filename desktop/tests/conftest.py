@@ -37,3 +37,18 @@ os.environ["RAG_LEVEL"] = "standard"
 os.environ["RERANK_BACKEND"] = "none"
 
 import pytest  # noqa: E402
+
+
+@pytest.fixture
+def non_stub_backend(monkeypatch):
+    """Simulate an available non-stub backend for report tests.
+
+    Makes ``core.report_intent.is_stub_backend()`` return False so the
+    placeholder-report gate does not fire, while inference remains mocked
+    by the per-file ``stub_llm`` fixtures.  State is restored automatically
+    by ``monkeypatch`` even if the test fails.
+    """
+    import core.report_intent as ri
+    monkeypatch.setattr(ri, "is_stub_backend", lambda: False)
+    import server.orchestration as orchestration
+    monkeypatch.setattr(orchestration, "is_stub_backend", lambda: False)

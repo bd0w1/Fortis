@@ -98,7 +98,7 @@ def client():
     ("pptx", ".pptx", lambda b: b[:2] == b"PK"),
     ("pdf", ".pdf", lambda b: b[:4] == b"%PDF"),
 ])
-def test_stream_report_request_writes_file_to_report_dir(client, fmt, suffix, check):
+def test_stream_report_request_writes_file_to_report_dir(client, non_stub_backend, fmt, suffix, check):
     eng = _make_engagement(client, "Chat Export Co", f"Stream {fmt}")
     _upload(client, eng["id"], "password=hunter2\n")
 
@@ -122,7 +122,7 @@ def test_stream_report_request_writes_file_to_report_dir(client, fmt, suffix, ch
     assert m and m.group(1) == filename
 
 
-def test_stream_report_request_format_selection(client):
+def test_stream_report_request_format_selection(client, non_stub_backend):
     eng = _make_engagement(client, "Chat Export Co", "Format Select")
     _upload(client, eng["id"], "password=hunter2\n")
     for text, fmt in (
@@ -181,7 +181,7 @@ def test_stream_summary_question_is_chat_not_report(client, monkeypatch):
 
 # ---- /chat non-streaming parity -------------------------------------------
 
-def test_chat_report_request_writes_file(client):
+def test_chat_report_request_writes_file(client, non_stub_backend):
     eng = _make_engagement(client, "Chat Export Co", "Non Stream")
     _upload(client, eng["id"], "password=hunter2\n")
     before = _reports_before()
@@ -193,7 +193,7 @@ def test_chat_report_request_writes_file(client):
 
 
 # ---- /report slash command --------------------------------------------------
-def test_report_slash_command_generates_and_downloads(client):
+def test_report_slash_command_generates_and_downloads(client, non_stub_backend):
     eng = _make_engagement(client, "Slash Co", "Slash Report")
     _upload(client, eng["id"], "password=hunter2\n")
     resp = client.post("/engagements/active", json={"user_id": "local", "engagement_id": eng["id"]})
@@ -212,7 +212,7 @@ def test_report_slash_command_generates_and_downloads(client):
 
 # ---- error surfaces ----------------------------------------------------------
 
-def test_stream_report_without_documents_is_friendly_error(client):
+def test_stream_report_without_documents_is_friendly_error(client, non_stub_backend):
     eng = _make_engagement(client, "Chat Export Co", "No Docs")
     resp = client.post(
         "/chat/stream",
@@ -249,7 +249,7 @@ def test_stream_report_placeholder_gate_without_allow_stub(client, monkeypatch):
     assert set(os.listdir(settings.report_dir)) - before == set()
 
 
-def test_chat_report_engagement_not_found_404():
+def test_chat_report_engagement_not_found_404(non_stub_backend):
     from server.app import app as server_app
 
     with TestClient(server_app) as client:
@@ -257,7 +257,7 @@ def test_chat_report_engagement_not_found_404():
         assert resp.status_code == 404
 
 
-def test_invalid_report_format_via_chat_returns_400(client):
+def test_invalid_report_format_via_chat_returns_400(client, non_stub_backend):
     eng = _make_engagement(client, "Chat Export Co", "Bad Fmt")
     _upload(client, eng["id"], "password=hunter2\n")
     # detector never selects an unsupported format, but the shared builder
